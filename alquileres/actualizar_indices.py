@@ -12,6 +12,7 @@ Fuentes:
 """
 import json
 import os
+import time
 import urllib.request
 from datetime import date, datetime, timezone
 
@@ -21,10 +22,19 @@ IPC_SERIE = "148.3_INIVELNAL_DICI_M_26"
 SALIDA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "indices.json")
 
 
-def leer(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "kw-calculadora-alquileres"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode("utf-8"))
+def leer(url, intentos=4):
+    """Pide la URL con reintentos (las fuentes oficiales a veces tardan o devuelven 5xx)."""
+    ultimo = None
+    for i in range(intentos):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "kw-calculadora-alquileres"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:  # timeout, 5xx, respuesta rota
+            ultimo = e
+            print(f"  intento {i + 1} falló: {e}")
+            time.sleep(15 * (i + 1))
+    raise ultimo
 
 
 def bcra(var):
@@ -52,13 +62,29 @@ def ipc():
 
 
 def main():
+    # Lo que ya había: si una fuente no responde, esa serie queda como estaba y el resto se actualiza igual.
+    try:
+        with open(SALIDA, encoding="utf-8") as f:
+            previo = json.load(f)
+    except Exception:
+        previo = {}
     salida = {"actualizado": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    for k, v in BCRA.items():
-        salida[k] = bcra(v)
-    salida["ipc"] = ipc()
-    for k in ("icl", "cer", "uva", "ipc"):
-        if len(salida[k]) < 12:
-            raise SystemExit(f"{k}: vinieron muy pocos datos, no piso el archivo")
+    fuentes = [(k, (lambda v=v: bcra(v))) for k, v in BCRA.items()] + [("ipc", ipc)]
+    fallaron = []
+    for k, f in fuentes:
+        try:
+            nuevo = f()
+            if k != "dolar" and len(nuevo) < 12:
+                raise ValueError("vinieron muy pocos datos")
+            salida[k] = nuevo
+        except Exception as e:
+            print(f"{k}: no se pudo actualizar ({e}); queda la serie anterior")
+            fallaron.append(k)
+            salida[k] = previo.get(k, {})
+    if len(fallaron) == len(fuentes):
+        raise SystemExit("No respondió ninguna fuente: no piso el archivo")
+    if fallaron:
+        salida["sin_actualizar"] = fallaron
     with open(SALIDA, "w", encoding="utf-8") as f:
         json.dump(salida, f, separators=(",", ":"))
     print({k: (len(v), list(v)[-1]) for k, v in salida.items() if isinstance(v, dict)})
